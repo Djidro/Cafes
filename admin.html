@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Staff</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="wrap" id="app"></div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script>
+const C = window.CONFIG, db = supabase.createClient(C.SUPABASE_URL, C.SUPABASE_ANON_KEY);
+const $ = s => document.querySelector(s), app = $('#app');
+const money = n => C.CURRENCY + Number(n).toFixed(2);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let tab = 'orders', channel;
+
+async function start() {
+  const { data } = await db.auth.getSession();
+  data.session ? shell() : login();
+}
+function login(msg = '') {
+  app.innerHTML = `<header><h1>${esc(C.CAFE_NAME)} staff</h1></header><div class="panel" style="max-width:360px">
+  <label for="em">Email</label><input id="em" type="email" autocomplete="username">
+  <label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password">
+  <p class="bad" id="le">${esc(msg)}</p><button class="btn" id="go" style="width:100%">Sign in</button></div>`;
+  const go = async () => {
+    const { error } = await db.auth.signInWithPassword({ email: $('#em').value.trim(), password: $('#pw').value });
+    error ? login('Email or password is wrong.') : shell();
+  };
+  $('#go').onclick = go; $('#pw').onkeydown = e => e.key === 'Enter' && go();
+}
+function shell() {
+  app.innerHTML = `<header><h1>${esc(C.CAFE_NAME)} staff</h1><button class="btn sec sm" id="out">Sign out</button></header>
+  <div class="tabs">${['orders', 'redeem', 'menu', 'customers', 'feedback'].map(t => `<button class="chip ${t === tab ? 'on' : ''}" data-t="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}</div><div id="view"></div>`;
+  $('#out').onclick = async () => { await db.auth.signOut(); if (channel) db.removeChannel(channel); login(); };
+  document.querySelector('.tabs').onclick = e => { if (e.target.dataset.t) { tab = e.target.dataset.t; shell(); } };
+  ({ orders, redeem, menu, customers, feedback })[tab]();
+}
+
+// ---- Orders (live) ----
+const NEXT = { new: 'preparing', preparing: 'ready', ready: 'done' };
+async function orders() {
+  const draw = async () => {
+    const { data, error } = await db.from('orders').select('*, order_items(*)').neq('status', 'done').order('created_at');
+    if (!$('#view')) return;
+    if (error) { $('#view').innerHTML = '<p class="bad">Could not load orders.</p>'; return; }
+    $('#view').innerHTML = data.length ? `<div class="grid">${data.map(o => `<div class="panel">
+      <div class="row"><b class="serif" style="font-size:18px">${esc(o.customer_name)}${o.table_no ? ' · table ' + esc(o.table_no) : ''}</b><span class="fix badge ${o.status}">${o.status}</span></div>
+      <div class="mut">${new Date(o.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · ${money(o.total)}</div>
+      <ul style="padding-left:18px">${o.order_items.map(i => `<li>${i.qty} × ${esc(i.name)}</li>`).join('')}</ul>
+      ${o.note ? `<p class="mut">“${esc(o.note)}”</p>` : ''}
+      <button class="btn sm" data-id="${o.id}" data-to="${NEXT[o.status]}">Mark ${NEXT[o.status]}</button></div>`).join('')}</div>` : '<p class="mut">No open orders. New ones appear here by themselves.</p>';
+  };
+  $('#view').onclick = async e => { if (e.target.dataset.to) { await db.from('orders').update({ status: e.target.dataset.to }).eq('id', e.target.dataset.id); draw(); } };
+  if (channel) db.removeChannel(channel);
+  channel = db.channel('orders').on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, p => { if (p.eventType === 'INSERT') beep(); draw(); }).subscribe();
+  draw();
+}
+function beep() {
+  try { const a = new AudioContext(), o = a.createOscillator(); o.frequency.value = 880; o.connect(a.destination); o.start(); o.stop(a.currentTime + .25); } catch {}
+}
+
+// ---- Redeem ----
+function redeem() {
+  $('#view').innerHTML = `<div class="panel"><label for="rc">Reward code, or the customer’s phone number if they lost it</label><div class="row"><input id="rc" placeholder="CF-XXXXX or phone" autocapitalize="characters"><button class="btn fix" id="find">Check</button></div></div><div id="res"></div>`;
+  const card = (r, who) => {
+    const expired = new Date(r.expires_at) < new Date(), used = !!r.redeemed_at;
+    return `<div class="panel"><h2>${esc(r.kind)} <span class="mut" style="font-size:14px">${esc(r.code)}</span></h2>${who ? `<p>${esc(who.name)} · ${esc(who.phone)}</p>` : ''}
+      ${used ? `<p class="bad">Already redeemed on ${new Date(r.redeemed_at).toLocaleString()}.</p>` : expired ? '<p class="bad">Expired.</p>' : `<p class="ok">Valid until ${new Date(r.expires_at).toLocaleDateString()}.</p><button class="btn" data-use="${r.id}">Redeem now</button>`}</div>`;
+  };
+  const find = async () => {
+    const raw = $('#rc').value.trim();
+    if (/^[\d+ ()-]{6,}$/.test(raw)) {
+      const digits = raw.replace(/\D/g, '').slice(-9);
+      const { data } = await db.from('customers').select('name, phone, rewards(*)').like('phone', '%' + digits);
+      const out = (data || []).flatMap(c => c.rewards.filter(r => !r.redeemed_at && new Date(r.expires_at) > new Date()).map(r => card(r, c)));
+      $('#res').innerHTML = out.join('') || '<p class="bad">No active rewards for that number.</p>'; return;
+    }
+    const { data } = await db.from('rewards').select('*, customers(name, phone)').eq('code', raw.toUpperCase()).maybeSingle();
+    $('#res').innerHTML = data ? card(data, data.customers) : '<p class="bad">No reward with that code. Check the spelling.</p>';
+  };
+  $('#res').onclick = async e => {
+    const id = e.target.dataset.use; if (!id) return;
+    await db.from('rewards').update({ redeemed_at: new Date().toISOString() }).eq('id', id).is('redeemed_at', null);
+    $('#res').innerHTML = '<div class="panel ok"><b>Redeemed ✓</b></div>';
+  };
+  $('#find').onclick = find; $('#rc').onkeydown = e => e.key === 'Enter' && find();
+}
+
+// ---- Menu ----
+async function menu() {
+  const { data } = await db.from('menu_items').select('*').order('sort').order('name');
+  $('#view').innerHTML = `<div class="panel"><b>Add an item</b><div class="row" style="flex-wrap:wrap;margin-top:8px">
+    <input id="n" placeholder="Name"><input id="p" type="number" step="0.01" placeholder="Price"><input id="c" placeholder="Category (e.g. Coffee)"><button class="btn fix" id="add">Add</button></div></div>
+    ${data.map(i => `<div class="panel" data-id="${i.id}"><div class="row" style="flex-wrap:wrap">
+      <input data-f="name" value="${esc(i.name)}" aria-label="Name"><input data-f="price" type="number" step="0.01" value="${i.price}" aria-label="Price" style="max-width:100px">
+      <input data-f="category" value="${esc(i.category)}" aria-label="Category"></div>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap"><input data-f="description" value="${esc(i.description)}" placeholder="Description" aria-label="Description">
+      <input data-f="tags" value="${esc(i.tags.join(', '))}" placeholder="Tags: vegan, gluten-free" aria-label="Tags">
+      <label class="fix row" style="margin:0"><input type="checkbox" data-f="available" ${i.available ? 'checked' : ''} style="width:auto"> On menu</label>
+      <button class="btn sec sm fix" data-del="1">Delete</button></div></div>`).join('')}`;
+  $('#add').onclick = async () => {
+    const name = $('#n').value.trim(); if (!name || $('#p').value === '') return;
+    await db.from('menu_items').insert({ name, price: +$('#p').value, category: $('#c').value.trim() || 'Other' }); menu();
+  };
+  $('#view').onchange = async e => {
+    const f = e.target.dataset.f, row = e.target.closest('[data-id]'); if (!f || !row) return;
+    let v = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+    if (f === 'tags') v = v.split(',').map(s => s.trim()).filter(Boolean);
+    if (f === 'price') v = +v;
+    const { error } = await db.from('menu_items').update({ [f]: v }).eq('id', row.dataset.id);
+    e.target.style.borderColor = error ? 'var(--bad)' : 'var(--ok)';
+  };
+  $('#view').onclick = async e => {
+    if (!e.target.dataset.del) return;
+    if (confirm('Delete this item? Hide it with “On menu” instead if you may bring it back.')) { await db.from('menu_items').delete().eq('id', e.target.closest('[data-id]').dataset.id); menu(); }
+  };
+}
+
+// ---- Customers ----
+async function customers() {
+  const { data } = await db.from('customers').select('*').order('created_at', { ascending: false });
+  const refs = {}; data.forEach(c => { if (c.referred_by) refs[c.referred_by] = (refs[c.referred_by] || 0) + 1; });
+  const days = b => { if (!b) return null; const t = new Date(), d = new Date(b + 'T00:00'); d.setFullYear(t.getFullYear());
+    if (d < new Date(t.toDateString())) d.setFullYear(t.getFullYear() + 1); return Math.round((d - new Date(t.toDateString())) / 864e5); };
+  $('#view').innerHTML = `<p class="mut">${data.length} customers. Birthdays in the next 14 days are marked.</p>` + data.map(c => {
+    const d = days(c.birthday);
+    const sms = c.unsubscribed ? 'opted out' : c.sms_consent ? 'texts on' : 'no texts';
+    return `<div class="panel row"><div><b>${esc(c.name)}</b><div class="mut">${esc(c.phone)} · ${sms}${refs[c.id] ? ' · invited ' + refs[c.id] : ''}</div></div><div class="fix mut" style="text-align:right">${c.birthday ? new Date(c.birthday + 'T00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : ''}${d !== null && d <= 14 ? `<br><span class="badge new">${d === 0 ? 'today' : 'in ' + d + 'd'}</span>` : ''}</div></div>`;
+  }).join('');
+}
+
+// ---- Feedback ----
+async function feedback() {
+  const { data } = await db.from('feedback').select('*, orders(customer_name, table_no)').order('created_at', { ascending: false }).limit(100);
+  const avg = data.length ? (data.reduce((a, f) => a + f.rating, 0) / data.length).toFixed(1) : '–';
+  $('#view').innerHTML = `<p class="mut">Average rating: <b>${avg}</b> from ${data.length} reviews</p>` + (data.map(f => `<div class="panel"><b>${'★'.repeat(f.rating)}<span class="mut">${'★'.repeat(5 - f.rating)}</span></b> <span class="mut">${esc(f.orders?.customer_name || '')}${f.orders?.table_no ? ' · table ' + esc(f.orders.table_no) : ''} · ${new Date(f.created_at).toLocaleDateString()}</span>${f.comment ? `<p>“${esc(f.comment)}”</p>` : ''}</div>`).join('') || '<p class="mut">No reviews yet.</p>');
+}
+start();
+</script>
+</body>
+</html>

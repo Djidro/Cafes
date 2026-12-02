@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Menu</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="wrap">
+  <header><h1 id="name"></h1><div class="row fix"><button class="btn sec sm" id="ask">Ask ✦</button><button class="btn sec sm" id="myReward" hidden>My rewards</button></div></header>
+  <div class="chips" id="chips"></div>
+  <main id="menu"><p class="mut">Loading menu…</p></main>
+</div>
+<button class="bar" id="bar" hidden></button>
+<dialog id="dlg"></dialog>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script>
+const C = window.CONFIG, db = supabase.createClient(C.SUPABASE_URL, C.SUPABASE_ANON_KEY);
+const $ = s => document.querySelector(s), dlg = $('#dlg');
+const money = n => C.CURRENCY + Number(n).toFixed(2);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const store = {
+  get: k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+const qs = new URLSearchParams(location.search), tableNo = qs.get('table') || '', refParam = qs.get('ref') || store.get('ref') || '';
+if (qs.get('ref')) store.set('ref', qs.get('ref'));
+let items = [], cart = {}, tag = '', poll, chat = [];
+document.title = C.CAFE_NAME; $('#name').textContent = C.CAFE_NAME;
+
+function show(html) { dlg.innerHTML = html; dlg.onclick = null; if (!dlg.open) dlg.showModal(); }
+const closeBtn = (label = 'Close') => `<button class="btn sec" style="width:100%;margin-top:10px" onclick="dlg.close()">${label}</button>`;
+
+// ---- Menu ----
+async function loadMenu() {
+  const { data, error } = await db.from('menu_items').select('*').order('sort').order('name');
+  if (error) { $('#menu').innerHTML = '<p class="bad">The menu could not load. Check your connection and refresh.</p>'; return; }
+  items = data; render();
+}
+function render() {
+  const tags = [...new Set(items.flatMap(i => i.tags))];
+  $('#chips').innerHTML = tags.length ? ['', ...tags].map(t => `<button class="chip ${t === tag ? 'on' : ''}" data-t="${esc(t)}">${t ? esc(t) : 'All'}</button>`).join('') : '';
+  const list = items.filter(i => !tag || i.tags.includes(tag));
+  const cats = [...new Set(list.map(i => i.category))];
+  $('#menu').innerHTML = cats.map(c => `<h2 class="cat">${esc(c)}</h2>` + list.filter(i => i.category === c).map(i =>
+    `<div class="item"><div class="t"><div class="n">${esc(i.name)}${i.tags.map(t => `<span class="tag">${esc(t)}</span>`).join('')}</div><div class="d">${esc(i.description)}</div></div><div class="p">${money(i.price)}</div><button class="add" aria-label="Add ${esc(i.name)}" data-id="${i.id}">+</button></div>`).join('')).join('') || '<p class="mut">The menu is empty.</p>';
+  bar();
+}
+function bar() {
+  const n = Object.values(cart).reduce((a, b) => a + b, 0);
+  const total = items.reduce((a, i) => a + (cart[i.id] || 0) * i.price, 0);
+  $('#bar').hidden = !n;
+  $('#bar').innerHTML = `<span>View order (${n})</span><span>${money(total)}</span>`;
+}
+$('#chips').onclick = e => { if (e.target.dataset.t !== undefined) { tag = e.target.dataset.t; render(); } };
+$('#menu').onclick = e => { const id = e.target.dataset.id; if (id) { cart[id] = (cart[id] || 0) + 1; bar(); } };
+$('#bar').onclick = openCart;
+
+// ---- AI menu chat ----
+function openChat() {
+  show(`<h2>Ask about the menu ✦</h2><div id="cl" style="max-height:45vh;overflow:auto;margin:10px 0"></div>
+  <div class="row"><input id="ci" placeholder="Anything vegan? Something sweet?" aria-label="Your question"><button class="btn fix" id="cs">Send</button></div>
+  <p class="mut" style="font-size:12px">I only know what is on the menu. For allergies, always confirm with our staff.</p>${closeBtn()}`);
+  const L = $('#cl');
+  const bub = (t, me, ids = []) => {
+    const d = document.createElement('div');
+    d.style.cssText = `margin:6px 0;padding:9px 12px;border-radius:12px;max-width:90%;${me ? 'margin-left:auto;background:#3d524b' : 'background:var(--bg)'}`;
+    d.textContent = t;
+    ids.forEach(id => { const i = items.find(x => x.id === id); if (!i) return;
+      const b = document.createElement('button'); b.className = 'btn sm'; b.style.cssText = 'display:block;margin-top:6px';
+      b.textContent = `+ Add ${i.name} (${money(i.price)})`;
+      b.onclick = () => { cart[id] = (cart[id] || 0) + 1; bar(); b.textContent = 'Added ✓'; b.disabled = true; };
+      d.appendChild(b); });
+    L.appendChild(d); L.scrollTop = L.scrollHeight; return d;
+  };
+  if (!chat.length) bub('Hi! Tell me what you feel like and I will suggest something.', false);
+  chat.forEach(m => bub(m.content, m.role === 'user'));
+  const send = async () => {
+    const text = $('#ci').value.trim(); if (!text) return;
+    $('#ci').value = ''; chat.push({ role: 'user', content: text }); bub(text, true);
+    const w = bub('…', false); $('#cs').disabled = true;
+    const { data, error } = await db.functions.invoke('menu-chat', { body: { messages: chat.slice(-8) } });
+    w.remove(); $('#cs').disabled = false;
+    if (error || !data || !data.reply) { chat.pop(); bub('Sorry, I could not answer just now. Please ask our staff.', false); return; }
+    chat.push({ role: 'assistant', content: data.reply }); bub(data.reply, false, data.item_ids || []);
+  };
+  $('#cs').onclick = send; $('#ci').onkeydown = e => e.key === 'Enter' && send(); $('#ci').focus();
+}
+$('#ask').onclick = openChat;
+
+// ---- Order ----
+function openCart() {
+  const lines = items.filter(i => cart[i.id]);
+  if (!lines.length) return dlg.close();
+  const total = lines.reduce((a, i) => a + cart[i.id] * i.price, 0);
+  show(`<h2>Your order</h2>
+  ${lines.map(i => `<div class="item"><div class="t">${esc(i.name)}<div class="d">${money(i.price)}</div></div><div class="qty"><button data-m="${i.id}" aria-label="Remove one">−</button><b>${cart[i.id]}</b><button data-p="${i.id}" aria-label="Add one">+</button></div></div>`).join('')}
+  <p class="row" style="justify-content:space-between"><b>Total</b><b style="text-align:right">${money(total)}</b></p>
+  <label for="cn">Your name</label><input id="cn" value="${esc(store.get('name') || '')}" autocomplete="given-name">
+  <label for="ct">Table number</label><input id="ct" value="${esc(tableNo)}" inputmode="numeric">
+  <label for="cno">Notes for the kitchen (optional)</label><textarea id="cno" rows="2"></textarea>
+  <p id="err" class="bad"></p>
+  <button class="btn" style="width:100%" id="place">Place order</button>${closeBtn('Keep browsing')}`);
+  dlg.onclick = e => {
+    const m = e.target.dataset.m, p = e.target.dataset.p;
+    if (m) { cart[m]--; if (!cart[m]) delete cart[m]; bar(); openCart(); }
+    if (p) { cart[p]++; bar(); openCart(); }
+  };
+  $('#place').onclick = place;
+}
+async function place() {
+  const name = $('#cn').value.trim();
+  if (!name) { $('#err').textContent = 'Enter your name so we can call you.'; return; }
+  $('#place').disabled = true; store.set('name', name);
+  const { data, error } = await db.rpc('place_order', {
+    p_name: name, p_table: $('#ct').value.trim(), p_note: $('#cno').value.trim(),
+    p_items: Object.entries(cart).map(([id, qty]) => ({ id, qty }))
+  });
+  if (error) { $('#err').textContent = error.message; $('#place').disabled = false; return; }
+  cart = {}; bar(); store.set('order', data); track(data);
+}
+const STEPS = ['new', 'preparing', 'ready', 'done'];
+const LABEL = { new: 'Order received', preparing: 'Being prepared', ready: 'Ready. Come and get it!' };
+function track(id) {
+  const draw = s => {
+    if (s === 'done') { clearInterval(poll); store.set('order', null); return review(id); }
+    const i = STEPS.indexOf(s);
+    show(`<h2>${LABEL[s] || 'Order placed'}</h2><div class="steps">${STEPS.slice(0, 3).map((_, k) => `<i class="${k <= i ? 'on' : ''}"></i>`).join('')}</div><p class="mut">This page updates by itself. Pay at the counter.</p>${closeBtn()}`);
+  };
+  const tick = async () => { const { data } = await db.rpc('get_order_status', { p_id: id }); if (data) draw(data); };
+  clearInterval(poll); draw('new'); poll = setInterval(tick, 5000); tick();
+}
+
+// ---- Review ----
+function review(id) {
+  show(`<h2>Enjoy! How was it?</h2><div class="row" style="justify-content:center;margin:14px 0">${[1,2,3,4,5].map(n => `<button class="add" data-r="${n}" aria-label="${n} stars" style="font-size:22px">${n}★</button>`).join('')}</div>${closeBtn('Not now')}`);
+  dlg.onclick = async e => {
+    const r = +e.target.dataset.r; if (!r) return;
+    await db.rpc('submit_feedback', { p_order: id, p_rating: r, p_comment: '' });
+    if (r >= 4) show(`<h2>Thank you!</h2><p class="mut">We are so glad you enjoyed it.</p>${C.GOOGLE_REVIEW_URL ? `<a class="btn" style="display:block;text-align:center;text-decoration:none" href="${esc(C.GOOGLE_REVIEW_URL)}" target="_blank" rel="noopener">Share it on Google</a>` : ''}${closeBtn()}`);
+    else {
+      show(`<h2>Thanks for telling us</h2><label for="fc">What could we do better?</label><textarea id="fc" rows="3"></textarea><button class="btn" id="fs" style="width:100%;margin-top:10px">Send to the team</button>${closeBtn('Skip')}`);
+      $('#fs').onclick = async () => { await db.rpc('submit_feedback', { p_order: id, p_rating: r, p_comment: $('#fc').value }); show(`<h2>Thank you</h2><p class="mut">Our team reads every message.</p>${closeBtn()}`); };
+    }
+  };
+}
+
+// ---- Rewards and referral ----
+function showRewards() {
+  const s = store.get('reward'); if (!s) return;
+  const list = s.rewards || [], link = `${location.origin}${location.pathname}?ref=${s.ref_code}`;
+  show(`<h2>${list.length ? 'Your rewards' : 'No active rewards'}</h2>
+  ${list.map(r => `<div class="ticket"><div class="serif" style="font-size:20px">${esc(r.kind)}</div><div class="code">${esc(r.code)}</div><div class="mut">Valid until ${new Date(r.expires_at).toLocaleDateString(undefined, { day: 'numeric', month: 'long' })}</div></div>`).join('')}
+  ${list.length ? '<p class="mut">Show a code to our staff when you visit.</p>' : ''}
+  <div class="panel"><b>Bring a friend</b><p class="mut" style="margin:4px 0 10px">You both get 10% off when they sign up with your link.</p><button class="btn" id="share" style="width:100%">Share with a friend</button></div>${closeBtn()}`);
+  $('#share').onclick = async () => {
+    const text = `Get a free appetizer at ${C.CAFE_NAME} and 10% off with my link:`;
+    try { if (navigator.share) { await navigator.share({ title: C.CAFE_NAME, text, url: link }); return; } } catch { return; }
+    try { await navigator.clipboard.writeText(`${text} ${link}`); $('#share').textContent = 'Link copied ✓'; } catch { $('#share').textContent = link; }
+  };
+}
+function offer() {
+  show(`<div style="font-size:34px">🎁</div><h2>${esc(C.OFFER_TITLE)}</h2><p class="mut">${esc(C.OFFER_TEXT)}. Tell us who you are and it's yours.${refParam ? ' A friend invited you, so you also get 10% off.' : ''}</p>
+  <label for="rn">Name</label><input id="rn" autocomplete="given-name" value="${esc(store.get('name') || '')}">
+  <label for="rp">Mobile number (with country code, e.g. +1…)</label><input id="rp" type="tel" autocomplete="tel">
+  <label for="rb">Birthday (optional, for a birthday gift)</label><input id="rb" type="date">
+  <label class="row" style="margin-top:12px;align-items:flex-start;color:var(--ink)"><input id="rs" type="checkbox" style="width:auto;margin-top:4px" checked><span class="mut">Text me my gift, reminders and offers from ${esc(C.CAFE_NAME)}. Message rates may apply. Reply STOP any time.</span></label>
+  <p class="mut" style="font-size:12px">We keep your details only for this. Ask us any time to delete them.</p>
+  <p id="rerr" class="bad"></p>
+  <button class="btn" style="width:100%" id="claim">Claim my reward</button>
+  <button class="btn sec" style="width:100%;margin-top:8px" id="later">Maybe later</button>`);
+  $('#later').onclick = () => { store.set('declined', true); dlg.close(); };
+  $('#claim').onclick = async () => {
+    $('#claim').disabled = true;
+    const { data, error } = await db.rpc('claim_reward', { p_name: $('#rn').value, p_phone: $('#rp').value, p_birthday: $('#rb').value || null, p_consent: $('#rs').checked, p_ref: refParam });
+    if (error) { $('#rerr').textContent = error.message; $('#claim').disabled = false; return; }
+    if (data.existing) { $('#rerr').textContent = 'This number has already claimed its welcome reward. Ask our staff if you need your code.'; $('#claim').disabled = false; return; }
+    store.set('name', $('#rn').value.trim()); store.set('reward', data); $('#myReward').hidden = false; showRewards();
+  };
+}
+$('#myReward').onclick = showRewards;
+async function refreshRewards() {
+  const s = store.get('reward'); if (!s) return;
+  const { data } = await db.rpc('reward_status', { p_codes: (s.rewards || []).map(r => r.code) });
+  if (data) { const ok = new Set(data.filter(r => !r.redeemed && new Date(r.expires_at) > new Date()).map(r => r.code)); s.rewards = s.rewards.filter(r => ok.has(r.code)); store.set('reward', s); }
+}
+
+(async () => {
+  await loadMenu();
+  if (store.get('reward')) { $('#myReward').hidden = false; refreshRewards(); }
+  else if (!store.get('declined')) offer();
+  const o = store.get('order'); if (o && !dlg.open) track(o);
+})();
+</script>
+</body>
+</html>
